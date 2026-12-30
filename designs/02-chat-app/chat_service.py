@@ -22,6 +22,8 @@ import json
 import math
 import sys
 from dataclasses import dataclass
+from enum import IntEnum
+from itertools import count
 from pathlib import Path
 from typing import Callable
 
@@ -45,16 +47,28 @@ class ChatMessage:
     sent_at: float  # the sender's server clock. Looks like an order; isn't one (see the demo)
 
 
+class Receipt(IntEnum):
+    """Ordered states: a read proves delivery, and retries cannot undo either."""
+
+    SENT = 0
+    DELIVERED = 1
+    READ = 2
+
+
 class ChatService:
-    """Conversation logs, a delivery queue per user, and retry deduplication."""
+    """Conversation logs, delivery queues, retry deduplication, receipts and presence."""
 
     def __init__(self, server_clock_offsets: dict[str, float], clock: Clock,
-                 visibility_timeout: float = 30.0, dedupe_retries: bool = True) -> None:
+                 visibility_timeout: float = 30.0, dedupe_retries: bool = True,
+                 presence_timeout: float = 60.0) -> None:
         if not server_clock_offsets:
             raise ValueError("need at least one connection server")
         if not math.isfinite(visibility_timeout) or visibility_timeout <= 0:
             raise ValueError(
                 f"visibility_timeout must be finite and > 0, got {visibility_timeout}")
+        if not math.isfinite(presence_timeout) or presence_timeout <= 0:
+            raise ValueError("presence_timeout must be finite and > 0")
+        self._presence_timeout = presence_timeout
         # Each connection server's clock is off by a little; offsets model that drift.
         self._offsets = dict(server_clock_offsets)
         self._clock = clock
@@ -65,6 +79,9 @@ class ChatService:
         self._members: dict[str, list[str]] = {}
         self._logs: dict[str, list[ChatMessage]] = {}  # message with seq n is at index n - 1
         self.inboxes: dict[str, Queue] = {}
+        self._receipts: dict[tuple[str, int, str], Receipt] = {}
+        # Each device has its own deadline: one silent phone must not hide another.
+        self._heartbeats: dict[str, dict[str, float]] = {}
 
     def create(self, conversation: str, members: list[str]) -> None:
         if conversation in self._members:
@@ -117,12 +134,57 @@ class ChatService:
         self._check_member(user, conversation)
         return self._logs[conversation][after_seq:]
 
+    def _message(self, user: str, conversation: str, seq: int) -> ChatMessage:
+        self._check_member(user, conversation)
+        log = self._logs[conversation]
+        if type(seq) is not int or not 1 <= seq <= len(log):
+            raise ValueError("seq must refer to an existing message")
+        return log[seq - 1]
+
+    def record_receipt(self, user: str, conversation: str, seq: int, state: Receipt) -> None:
+        """A recipient reports delivery or reading; the update is a monotonic maximum."""
+        message = self._message(user, conversation, seq)
+        if user == message.sender:
+            raise ValueError("the sender is not a recipient of their own message")
+        if not isinstance(state, Receipt) or state not in (Receipt.DELIVERED, Receipt.READ):
+            raise ValueError("receipt must be DELIVERED or READ")
+        key = (conversation, seq, user)
+        self._receipts[key] = max(self._receipts.get(key, Receipt.SENT), state)
+
+    def receipts(self, user: str, conversation: str, seq: int) -> dict[str, Receipt]:
+        """Members may see each recipient's state; SENT is the implicit initial state."""
+        message = self._message(user, conversation, seq)
+        return {member: self._receipts.get((conversation, seq, member), Receipt.SENT)
+                for member in self._members[conversation] if member != message.sender}
+
+    def heartbeat(self, user: str, device: str) -> None:
+        """Record a heartbeat for a known user's individual device, using server time."""
+        if user not in self.inboxes:
+            raise PermissionError(f"{user} has no conversations")
+        if not isinstance(device, str) or not device:
+            raise ValueError("device must be a non-empty ID")
+        self._heartbeats.setdefault(user, {})[device] = self._clock()
+
+    def is_online(self, viewer: str, conversation: str, user: str) -> bool:
+        """Presence is visible only to members; any live device makes a user online."""
+        self._check_member(viewer, conversation)
+        self._check_member(user, conversation)
+        devices = self._heartbeats.get(user, {})
+        now = self._clock()
+        for device, seen in list(devices.items()):
+            if now - seen >= self._presence_timeout:
+                del devices[device]
+        return bool(devices)
+
 
 class Phone:
     """One user's device: shows every message exactly once, in order, whatever the queue does."""
 
-    def __init__(self, service: ChatService, user: str) -> None:
+    _device_ids = count()
+
+    def __init__(self, service: ChatService, user: str, device: str | None = None) -> None:
         self._service = service
+        self.device = device if device is not None else f"phone-{next(self._device_ids)}"
         self.user = user
         self.shown: dict[str, list[ChatMessage]] = {}  # conversation -> messages on screen
         self.notices = 0  # notices handled, redeliveries included
@@ -152,13 +214,33 @@ class Phone:
                 return  # dead before the ack: the queue hands this notice out again later
             inbox.delete(notice.receipt)  # ack only once the messages are saved on the phone
 
-    def _catch_up(self, conversation: str, seq: int) -> bool:
-        """Make sure message `seq` is on screen. False if it already was."""
-        screen = self.shown.setdefault(conversation, [])
-        if seq <= len(screen):
+    def heartbeat(self) -> None:
+        self._service.heartbeat(self.user, self.device)
+
+    def open_chat(self, conversation: str) -> None:
+        """A second phone can read history even if another phone acked the shared notice."""
+        self._catch_up(conversation, None)
+
+    def mark_read(self, conversation: str, seq: int) -> None:
+        """Reading is explicit, not implied by background delivery."""
+        screen = self.shown.get(conversation, [])
+        if type(seq) is not int or not 1 <= seq <= len(screen):
+            raise ValueError("the message must be on this phone before it can be read")
+        self._service.record_receipt(self.user, conversation, seq, Receipt.READ)
+
+    def _catch_up(self, conversation: str, seq: int | None) -> bool:
+        """Fetch missing messages, or explicitly refresh from the conversation log."""
+        screen = self.shown.get(conversation, [])
+        if seq is not None and seq <= len(screen):
             return False
         # Read the log from the last message shown, not just message `seq`: that also fills
         # any gap left by a notice that's delayed, redelivered later or out of order.
-        screen += self._service.history(self.user, conversation, after_seq=len(screen))
+        new = self._service.history(self.user, conversation, after_seq=len(screen))
+        screen += new
+        self.shown[conversation] = screen
         self.log_reads += 1
-        return True
+        for message in new:
+            if message.sender != self.user:
+                self._service.record_receipt(
+                    self.user, conversation, message.seq, Receipt.DELIVERED)
+        return bool(new)

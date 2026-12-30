@@ -1,4 +1,4 @@
-"""Run the chat app: ordering across servers, retries on a bad network, and flaky phones."""
+"""Run the chat app: ordering, safe retries, delivery, receipts and presence."""
 
 from __future__ import annotations
 
@@ -76,19 +76,48 @@ def group_delivery(rng: random.Random) -> tuple[ChatService, dict[str, Phone]]:
     return service, phones
 
 
+def receipts_and_presence() -> None:
+    clock = SimulatedClock()
+    service = ChatService({"chat-1": 0.0}, clock, presence_timeout=10)
+    service.create("team", ["ana", "ben", "cat"])
+    ana, ben, tablet, cat = (Phone(service, user) for user in ("ana", "ben", "ben", "cat"))
+    message = ana.send("team", "lunch?", "m1", "chat-1")
+
+    def states() -> str:
+        return ", ".join(f"{user}={state.name}"
+                         for user, state in service.receipts("ana", "team", message.seq).items())
+
+    print("[4/4] Receipts and online presence (two devices for ben)")
+    print(f"      sent: {states()}")
+    ben.sync()
+    cat.sync()
+    ben.mark_read("team", message.seq)
+    tablet.open_chat("team")  # a late delivery from another device cannot undo READ
+    print(f"      after sync, read and late delivery: {states()}")
+    ben.heartbeat()
+    clock.now = 5
+    tablet.heartbeat()
+    clock.now = 10
+    print(f"      ben online after the first phone times out: "
+          f"{service.is_online('ana', 'team', 'ben')}")
+    clock.now = 15
+    print(f"      ben online after both stop heartbeating: "
+          f"{service.is_online('ana', 'team', 'ben')}")
+
+
 def main() -> None:
     print("SIMULATION: an in-memory chat app built from chapters 06 and 13\n")
     rng = random.Random(42)
 
     by_time, by_seq = ordering(rng)
-    print(f"[1/3] {PAIRS:,} chats: ana asks on chat-1, ben replies 20 to 500 ms later on chat-2,")
+    print(f"[1/4] {PAIRS:,} chats: ana asks on chat-1, ben replies 20 to 500 ms later on chat-2,")
     print(f"      whose clock runs {SKEW * 1000:.0f} ms behind. Replies sorted ABOVE the question:")
     print(f"      by server timestamp: {by_time:,} ({by_time / PAIRS:.1%}); "
           f"by sequence number: {by_seq}\n")
 
     runs = {dedupe: flaky_network(dedupe) for dedupe in (False, True)}
     attempts = runs[True][0]
-    print(f"[2/3] ana sends {MESSAGES:,} messages; {REQUEST_LOSS:.0%} of requests and "
+    print(f"[2/4] ana sends {MESSAGES:,} messages; {REQUEST_LOSS:.0%} of requests and "
           f"{REPLY_LOSS:.0%} of replies are lost,")
     print(f"      so her phone resends: {attempts:,} attempts in all. Messages stored:")
     for dedupe, label in ((False, "without client_message_id"), (True, "with client_message_id")):
@@ -102,7 +131,7 @@ def main() -> None:
     stale = sum(p.stale_notices for p in phones.values())
     complete = sum(p.shown["team"] == service.history(u, "team") for u, p in phones.items())
     reads = sum(p.log_reads for p in phones.values())
-    print(f"[3/3] A group of {MEMBERS} sends {GROUP_MESSAGES} messages. {OFFLINE} phones are "
+    print(f"[3/4] A group of {MEMBERS} sends {GROUP_MESSAGES} messages. {OFFLINE} phones are "
           "offline for the first half,")
     print(f"      and every phone crashes before acking {CRASH:.0%} of the notices it handles")
     print(f"      notices sent: {sent:,}; handed out: {handed_out:,} "
@@ -110,6 +139,8 @@ def main() -> None:
     print(f"      notices already covered by an earlier log read, dropped: {stale:,}")
     print(f"      log reads: {reads:,} (each one fetches every message missing from the screen)")
     print(f"      phones showing every message exactly once, in order: {complete} of {MEMBERS}")
+    print()
+    receipts_and_presence()
     print()
     print(f"RESULT: timestamps from two clocks misordered {by_time / PAIRS:.1%} of replies; "
           f"sequence numbers, {by_seq}.")

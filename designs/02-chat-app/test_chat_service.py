@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 import unittest
 
-from chat_service import ChatService, Phone
+from chat_service import ChatService, Phone, Receipt
 from idempotency import IdempotencyConflict  # importable once chat_service has set up the paths
 
 
@@ -198,6 +198,125 @@ class PhoneTest(unittest.TestCase):
         for bad in (float("nan"), float("inf"), 0, -1):
             with self.subTest(visibility_timeout=bad), self.assertRaises(ValueError):
                 ChatService({"chat-1": 0.0}, FakeClock(), visibility_timeout=bad)
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_group_receipts_are_per_recipient_and_read_is_explicit(self) -> None:
+        service, _ = make_service()
+        ana, ben, cat = (Phone(service, user) for user in ("ana", "ben", "cat"))
+        message = ana.send("team", "hi", "m1", "chat-1")
+        self.assertEqual(service.receipts("ana", "team", message.seq),
+                         {"ben": Receipt.SENT, "cat": Receipt.SENT})
+        ben.sync()
+        self.assertEqual(service.receipts("ana", "team", 1),
+                         {"ben": Receipt.DELIVERED, "cat": Receipt.SENT})
+        with self.assertRaises(ValueError):
+            cat.mark_read("team", 1)
+        ben.mark_read("team", 1)
+        cat.sync()
+        self.assertEqual(service.receipts("ana", "team", 1),
+                         {"ben": Receipt.READ, "cat": Receipt.DELIVERED})
+
+    def test_duplicate_out_of_order_and_retried_send_never_regress(self) -> None:
+        service, _ = make_service()
+        service.create("dm", ["ana", "ben"])
+        msg = service.send("ana", "dm", "hi", "m1", "chat-1")
+        service.record_receipt("ben", "dm", msg.seq, Receipt.READ)
+        for state in (Receipt.READ, Receipt.DELIVERED, Receipt.DELIVERED):
+            service.record_receipt("ben", "dm", msg.seq, state)
+        self.assertEqual(service.send("ana", "dm", "hi", "m1", "chat-1"), msg)
+        self.assertEqual(service.receipts("ana", "dm", 1), {"ben": Receipt.READ})
+        service.send("ana", "dm", "next", "m2", "chat-1")
+        self.assertEqual(service.receipts("ana", "dm", 2), {"ben": Receipt.SENT})
+
+    def test_two_phones_share_user_receipt_but_keep_their_own_screen(self) -> None:
+        service, _ = make_service()
+        service.send("ana", "team", "hi", "m1", "chat-1")
+        first, second = Phone(service, "ben"), Phone(service, "ben")
+        first.sync()
+        self.assertEqual(len(service.inboxes["ben"]), 0)
+        first.mark_read("team", 1)
+        second.open_chat("team")
+        self.assertEqual(second.shown["team"], first.shown["team"])
+        self.assertEqual(service.receipts("ana", "team", 1)["ben"], Receipt.READ)
+
+    def test_crash_and_redelivery_do_not_reset_read(self) -> None:
+        service, clock = make_service()
+        service.send("ana", "team", "hi", "m1", "chat-1")
+        first, second = Phone(service, "ben"), Phone(service, "ben")
+        first.sync(crashes=lambda: True)
+        first.mark_read("team", 1)
+        clock.now += 31
+        second.sync()
+        self.assertEqual(service.receipts("ana", "team", 1)["ben"], Receipt.READ)
+
+    def test_membership_invalid_sequence_and_sender_are_rejected(self) -> None:
+        service, _ = make_service()
+        service.send("ana", "team", "hi", "m1", "chat-1")
+        with self.assertRaises(PermissionError):
+            service.record_receipt("eve", "team", 1, Receipt.READ)
+        with self.assertRaises(PermissionError):
+            service.receipts("eve", "team", 1)
+        with self.assertRaises(ValueError):
+            service.record_receipt("ana", "team", 1, Receipt.READ)
+        for seq in (0, -1, 2, True, 1.0):
+            with self.subTest(seq=seq), self.assertRaises(ValueError):
+                service.record_receipt("ben", "team", seq, Receipt.READ)
+            with self.subTest(seq=seq), self.assertRaises(ValueError):
+                service.receipts("ana", "team", seq)
+        for state in (Receipt.SENT, 2, "READ"):
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                service.record_receipt("ben", "team", 1, state)
+        self.assertEqual(service.receipts("ana", "team", 1),
+                         {"ben": Receipt.SENT, "cat": Receipt.SENT})
+
+    def test_receipts_are_isolated_between_conversations(self) -> None:
+        service, _ = make_service()
+        service.create("dm", ["ana", "ben"])
+        for conv in ("dm", "team"):
+            service.send("ana", conv, "hi", "m1", "chat-1")
+        service.record_receipt("ben", "dm", 1, Receipt.READ)
+        self.assertEqual(service.receipts("ana", "team", 1)["ben"], Receipt.SENT)
+
+
+class PresenceTest(unittest.TestCase):
+    def test_two_devices_expire_independently_and_can_reconnect(self) -> None:
+        clock = FakeClock()
+        service = ChatService({"chat-1": 0.0}, clock, presence_timeout=10.0)
+        service.create("dm", ["ana", "ben"])
+        first, second = Phone(service, "ben"), Phone(service, "ben")
+        self.assertFalse(service.is_online("ana", "dm", "ben"))
+        first.heartbeat()
+        clock.now = 5.0
+        second.heartbeat()
+        clock.now = 10.0
+        self.assertTrue(service.is_online("ana", "dm", "ben"))
+        clock.now = 14.999
+        self.assertTrue(service.is_online("ana", "dm", "ben"))
+        clock.now = 15.0
+        self.assertFalse(service.is_online("ana", "dm", "ben"))
+        first.heartbeat()
+        self.assertTrue(service.is_online("ana", "dm", "ben"))
+
+    def test_presence_is_scoped_to_shared_conversation(self) -> None:
+        service, _ = make_service()
+        service.create("other", ["ana", "eve"])
+        Phone(service, "ben").heartbeat()
+        with self.assertRaises(PermissionError):
+            service.is_online("eve", "team", "ben")
+        with self.assertRaises(PermissionError):
+            service.is_online("ana", "other", "ben")
+        with self.assertRaises(PermissionError):
+            Phone(service, "unknown").heartbeat()
+        self.assertFalse(service.is_online("ana", "other", "eve"))
+
+    def test_invalid_timeout_and_device_id(self) -> None:
+        for bad in (0, -1, float("inf"), float("nan")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ChatService({"chat-1": 0.0}, FakeClock(), presence_timeout=bad)
+        service, _ = make_service()
+        with self.assertRaises(ValueError):
+            service.heartbeat("ben", "")
 
 
 if __name__ == "__main__":
